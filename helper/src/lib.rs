@@ -22,7 +22,6 @@ pub mod holders;
 pub mod params;
 pub mod pb;
 pub mod preview;
-pub mod recover;
 pub mod usbwatch;
 pub mod wire;
 

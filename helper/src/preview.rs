@@ -8,9 +8,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::num::NonZeroUsize;
-use std::os::fd::{AsRawFd, BorrowedFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -135,11 +135,21 @@ fn ioctl<T>(fd: i32, req: u64, arg: &mut T) -> Result<()> {
 
 pub struct Preview {
     stop: Arc<AtomicBool>,
-    /// Owned capture fd. Closed on Drop so a blocking STREAMON/DQBUF in the
-    /// worker wakes with EBADF instead of wedging the watch loop.
-    capture: Option<File>,
+    /// Eventfd polled alongside the V4L2 capture fd so Drop wakes the worker
+    /// cleanly without closing the capture fd out from under it.
+    wake: Arc<OwnedFd>,
     thread: Option<JoinHandle<()>>,
     pub dir: PathBuf,
+}
+
+fn new_eventfd() -> Result<OwnedFd> {
+    // SAFETY: eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) has no pointer arguments.
+    let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if raw < 0 {
+        return Err(Error::io_ctx(std::io::Error::last_os_error(), "eventfd"));
+    }
+    // SAFETY: `raw` is a newly created, owned Linux eventfd.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
 impl Preview {
@@ -166,7 +176,7 @@ impl Preview {
         let capture = File::options()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(device)
             .map_err(|e| {
                 if e.raw_os_error() == Some(libc::EBUSY) {
@@ -175,22 +185,23 @@ impl Preview {
                     Error::io_ctx(e, format!("open {device}"))
                 }
             })?;
-        let fd = capture.as_raw_fd();
+        let wake = Arc::new(new_eventfd()?);
+        let wake2 = Arc::clone(&wake);
         let stop = Arc::new(AtomicBool::new(false));
-        let stop2 = stop.clone();
+        let stop2 = Arc::clone(&stop);
         let dir2 = dir.clone();
         let _ = fps;
         let thread = thread::Builder::new()
             .name("camy-preview".into())
             .spawn(move || {
-                if let Err(e) = run(fd, width, height, &dir2, &stop2) {
+                if let Err(e) = run(&capture, &wake2, width, height, &dir2, &stop2) {
                     let _ = write_private(&dir2.join("error"), e.to_string().as_bytes());
                 }
             })
             .map_err(|e| Error::io_ctx(e, "preview thread"))?;
         Ok(Self {
             stop,
-            capture: Some(capture),
+            wake,
             thread: Some(thread),
             dir,
         })
@@ -203,9 +214,16 @@ impl Preview {
 
 impl Drop for Preview {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        // Close the capture fd so a kernel wait in STREAMON/DQBUF returns.
-        self.capture.take();
+        self.stop.store(true, Ordering::Release);
+        let one: u64 = 1;
+        // SAFETY: `self.wake` is a live eventfd; writing 8 bytes wakes poll().
+        unsafe {
+            let _ = libc::write(
+                self.wake.as_raw_fd(),
+                std::ptr::from_ref(&one).cast(),
+                std::mem::size_of::<u64>(),
+            );
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -259,6 +277,12 @@ pub fn ensure_camera_dir(serial: &str) -> Result<PathBuf> {
 /// Refuse to use a directory another uid could replace or read.
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<PathBuf> {
     let uid = current_uid();
+    if resolves_to_shared_tmp(dir) {
+        return Err(Error::io(format!(
+            "{} resolves to shared tmp",
+            dir.display()
+        )));
+    }
     if let Some(parent) = dir.parent() {
         if !parent_is_safe(parent, uid) {
             return Err(Error::io(format!(
@@ -267,32 +291,42 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<PathBuf> {
             )));
         }
     }
-    if dir.exists() {
-        let meta =
-            fs::metadata(dir).map_err(|e| Error::io_ctx(e, format!("stat {}", dir.display())))?;
-        if !meta.is_dir() {
-            return Err(Error::io(format!("{} is not a directory", dir.display())));
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(Error::io(format!("{} is a symlink", dir.display())));
+            }
+            if !meta.is_dir() {
+                return Err(Error::io(format!("{} is not a directory", dir.display())));
+            }
+            if meta.uid() != uid {
+                return Err(Error::io(format!(
+                    "{} is not owned by the current user",
+                    dir.display()
+                )));
+            }
         }
-        if meta.uid() != uid {
-            return Err(Error::io(format!(
-                "{} is not owned by the current user",
-                dir.display()
-            )));
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .map_err(|err| Error::io_ctx(err, "mkdir"))?;
+            let meta = fs::symlink_metadata(dir)
+                .map_err(|err| Error::io_ctx(err, format!("lstat {}", dir.display())))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Error::io(format!(
+                    "{} is not a real directory after create",
+                    dir.display()
+                )));
+            }
+            if meta.uid() != uid {
+                return Err(Error::io(format!(
+                    "{} ownership mismatch after create",
+                    dir.display()
+                )));
+            }
         }
-    } else {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|e| Error::io_ctx(e, "mkdir"))?;
-        let meta =
-            fs::metadata(dir).map_err(|e| Error::io_ctx(e, format!("stat {}", dir.display())))?;
-        if meta.uid() != uid {
-            return Err(Error::io(format!(
-                "{} ownership mismatch after create",
-                dir.display()
-            )));
-        }
+        Err(e) => return Err(Error::io_ctx(e, format!("lstat {}", dir.display()))),
     }
     restrict_mode(dir, 0o700)?;
     Ok(dir.to_path_buf())
@@ -303,18 +337,28 @@ pub fn harden_runtime_tree() -> Result<()> {
     let root = ensure_runtime_dir()?;
     if let Ok(rd) = fs::read_dir(&root) {
         for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
             let p = ent.path();
-            if p.is_dir() {
-                let _ = restrict_mode(&p, 0o700);
-                if let Ok(inner) = fs::read_dir(&p) {
-                    for f in inner.flatten() {
-                        let fp = f.path();
-                        let name = fp.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                        let preview_jpeg = name.starts_with("preview-")
-                            && fp.extension().is_some_and(|ext| ext == "jpg");
-                        if preview_jpeg || name == "covered" || name == "slot" || name == "error" {
-                            let _ = restrict_mode(&fp, 0o600);
-                        }
+            let _ = restrict_mode(&p, 0o700);
+            if let Ok(inner) = fs::read_dir(&p) {
+                for f in inner.flatten() {
+                    let Ok(fft) = f.file_type() else {
+                        continue;
+                    };
+                    if fft.is_symlink() || !fft.is_file() {
+                        continue;
+                    }
+                    let fp = f.path();
+                    let name = fp.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let preview_jpeg = name.starts_with("preview-")
+                        && fp.extension().is_some_and(|ext| ext == "jpg");
+                    if preview_jpeg || name == "covered" || name == "slot" || name == "error" {
+                        let _ = restrict_mode(&fp, 0o600);
                     }
                 }
             }
@@ -323,13 +367,13 @@ pub fn harden_runtime_tree() -> Result<()> {
     Ok(())
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut f = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
     f.write_all(bytes)
 }
@@ -349,32 +393,76 @@ fn wipe_preview_files(dir: &Path) {
 }
 
 pub fn restrict_mode(path: &Path, mode: u32) -> Result<()> {
-    let meta =
-        fs::metadata(path).map_err(|e| Error::io_ctx(e, format!("stat {}", path.display())))?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| Error::io_ctx(e, format!("lstat {}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(Error::io(format!("{} is a symlink", path.display())));
+    }
     if meta.uid() != current_uid() {
         return Err(Error::io(format!(
             "{} is not owned by the current user",
             path.display()
         )));
     }
-    let mut perms = meta.permissions();
-    perms.set_mode(mode);
-    fs::set_permissions(path, perms)
-        .map_err(|e| Error::io_ctx(e, format!("chmod {}", path.display())))
+    let perms = fs::Permissions::from_mode(mode);
+    if meta.file_type().is_socket() {
+        return fs::set_permissions(path, perms)
+            .map_err(|e| Error::io_ctx(e, format!("chmod {}", path.display())));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| Error::io_ctx(e, format!("open {}", path.display())))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| Error::io_ctx(e, format!("fstat {}", path.display())))?;
+    if fmeta.uid() != current_uid() {
+        return Err(Error::io(format!(
+            "{} is not owned by the current user",
+            path.display()
+        )));
+    }
+    file.set_permissions(perms)
+        .map_err(|e| Error::io_ctx(e, format!("fchmod {}", path.display())))
 }
 
 fn is_shared_tmp(p: &Path) -> bool {
     p.starts_with("/tmp") || p.starts_with("/var/tmp") || p.starts_with("/dev/shm")
 }
 
+fn resolves_to_shared_tmp(p: &Path) -> bool {
+    if is_shared_tmp(p) || p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return true;
+    }
+    let mut cur = p.to_path_buf();
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name().map(std::ffi::OsStr::to_os_string) else {
+            break;
+        };
+        tail.push(name);
+        if !cur.pop() {
+            break;
+        }
+    }
+    if let Ok(mut real) = fs::canonicalize(&cur) {
+        for part in tail.into_iter().rev() {
+            real.push(part);
+        }
+        return is_shared_tmp(&real);
+    }
+    false
+}
+
 pub(crate) fn choose_runtime_dir(xdg: Option<&Path>, state: Option<&Path>, uid: u32) -> PathBuf {
     if let Some(p) = xdg {
-        if p.is_absolute() && !is_shared_tmp(p) {
+        if p.is_absolute() && !resolves_to_shared_tmp(p) {
             return p.join("camy");
         }
     }
     if let Some(p) = state {
-        if p.is_absolute() && !is_shared_tmp(p) {
+        if p.is_absolute() && !resolves_to_shared_tmp(p) {
             return p.join("camy");
         }
     }
@@ -401,9 +489,15 @@ pub(crate) fn parent_mode_is_safe(owner: u32, mode: u32, uid: u32) -> bool {
 }
 
 fn parent_is_safe(parent: &Path, uid: u32) -> bool {
-    let Ok(meta) = fs::metadata(parent) else {
+    if resolves_to_shared_tmp(parent) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(parent) else {
         return false;
     };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
     parent_mode_is_safe(meta.uid(), meta.permissions().mode(), uid)
 }
 
@@ -435,10 +529,17 @@ impl Drop for Map {
 }
 
 #[allow(clippy::too_many_lines)]
-fn run(fd: i32, width: u32, height: u32, dir: &Path, stop: &AtomicBool) -> Result<()> {
-    // SAFETY: `fd` is the capture `File` held by `Preview` until Drop.
-    let file = unsafe { BorrowedFd::borrow_raw(fd) };
-    // SAFETY: `fd` is that same capture fd.
+fn run(
+    capture: &File,
+    wake: &OwnedFd,
+    width: u32,
+    height: u32,
+    dir: &Path,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let fd = capture.as_raw_fd();
+    let file = capture.as_fd();
+    // SAFETY: `capture` is owned exclusively by this thread for the duration of `run`.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL, 0);
         if flags >= 0 {
@@ -519,10 +620,13 @@ fn run(fd: i32, width: u32, height: u32, dir: &Path, stop: &AtomicBool) -> Resul
     let mut deadline = Instant::now() + Duration::from_secs(5);
     let wait = PollTimeout::try_from(Duration::from_millis(200)).unwrap_or(PollTimeout::ZERO);
     let _ = write_private(&dir.join("covered"), b"0");
-    while !stop.load(Ordering::Relaxed) {
-        let mut pfds = [PollFd::new(file, PollFlags::POLLIN)];
+    while !stop.load(Ordering::Acquire) {
+        let mut pfds = [
+            PollFd::new(file, PollFlags::POLLIN),
+            PollFd::new(wake.as_fd(), PollFlags::POLLIN),
+        ];
         let _ = poll(&mut pfds, wait);
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             break;
         }
         let mut buf = empty_buf(0);
@@ -742,6 +846,8 @@ mod tests {
         assert_eq!(p, PathBuf::from("/run/user/1000/camy"));
         let p = choose_runtime_dir(Some(Path::new("/dev/shm/run")), None, 9);
         assert_eq!(p, PathBuf::from("/run/user/9/camy"));
+        let p = choose_runtime_dir(Some(Path::new("/run/../tmp/camy")), None, 9);
+        assert_eq!(p, PathBuf::from("/run/user/9/camy"));
     }
 
     #[test]
@@ -782,12 +888,22 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    fn test_private_sandbox() -> PathBuf {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && !super::resolves_to_shared_tmp(p) && p.exists())
+            .or_else(|| {
+                std::env::var_os("XDG_CACHE_HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute() && !super::resolves_to_shared_tmp(p))
+            })
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+            .expect("private sandbox dir")
+    }
+
     #[test]
     fn ensure_private_dir_owns_created_dir() {
-        let sandbox = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(std::env::temp_dir);
+        let sandbox = test_private_sandbox();
         let outer = sandbox.join(format!("camy-priv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&outer);
         std::fs::create_dir_all(&outer).unwrap();
@@ -796,6 +912,21 @@ mod tests {
         super::ensure_private_dir(&dir).unwrap();
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(&outer);
+    }
+
+    #[test]
+    fn ensure_private_dir_and_restrict_mode_reject_symlinks() {
+        let sandbox = test_private_sandbox();
+        let outer = sandbox.join(format!("camy-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outer);
+        let real = outer.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        restrict_mode(&outer, 0o700).unwrap();
+        let link = outer.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(super::ensure_private_dir(&link).is_err());
+        assert!(restrict_mode(&link, 0o700).is_err());
         let _ = std::fs::remove_dir_all(&outer);
     }
 

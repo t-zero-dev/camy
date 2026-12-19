@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 cd "$(dirname "$0")/.."
 
 die() { printf 'install-window-rules test: %s\n' "$*" >&2; exit 1; }
@@ -42,6 +43,25 @@ if CAMY_HYPR_DIR=$work/hypr-tmp-link bash scripts/install-window-rules.sh >/dev/
   die "followed a hypr dir symlink into /tmp"
 fi
 grep -q 'shared tmp' "$work/err-link" || die "hypr symlink-tmp refusal did not name shared tmp"
+
+# A symlink hypr dir (even outside /tmp) is refused.
+realhypr=$work/realhypr
+mkdir -p "$realhypr"
+ln -s "$realhypr" "$work/hypr-any-link"
+if CAMY_HYPR_DIR=$work/hypr-any-link bash scripts/install-window-rules.sh >/dev/null 2>"$work/err-anylink"; then
+  die "followed a symlink hypr dir"
+fi
+grep -q 'symlink' "$work/err-anylink" || die "hypr symlink refusal did not name symlink"
+
+# A world-writable hyprland.lua is refused.
+wwdir=$work/wwhypr
+mkdir -p "$wwdir"
+printf 'require("default.hypr.omarchy")\n' > "$wwdir/hyprland.lua"
+chmod 666 "$wwdir/hyprland.lua"
+if CAMY_HYPR_DIR=$wwdir bash scripts/install-window-rules.sh >/dev/null 2>"$work/err-ww"; then
+  die "wrote to world-writable hyprland.lua"
+fi
+grep -q 'world-writable' "$work/err-ww" || die "world-writable refusal did not explain why"
 
 # A symlink dest is refused.
 linkdir=$work/linkhypr

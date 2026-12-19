@@ -14,11 +14,13 @@ jobs:
     with:
       arch: x86_64
       runner: ubuntu-24.04
+      use_cache: false
   arm:
     uses: ./.github/workflows/native.yml
     with:
       arch: aarch64
       runner: ubuntu-24.04-arm
+      use_cache: false
   bundle:
     needs: [x86, arm]
     runs-on: ubuntu-24.04
@@ -53,6 +55,8 @@ jobs:
         with:
           name: helper-release
           path: target/dist
+      - name: Verify packaged checksums
+        run: (cd target/dist && sha256sum -c SHA256SUMS)
       - name: Draft immutable assets
         env:
           GH_TOKEN: ${{ github.token }}

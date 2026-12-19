@@ -225,7 +225,7 @@ Item {
       previewOn = true
       previewBusy = false
       previewSeq += 1
-      previewPath = Model.previewFileUrl(ev.path || "", 0) ? String(ev.path) : ""
+      previewPath = Model.previewFileUrl(ev.path || "", 0, root.runtimeDir) ? String(ev.path) : ""
       if (ev.covered === true || ev.covered === 1 || ev.covered === "1") lensCovered = true
       else if (ev.covered === false || ev.covered === 0 || ev.covered === "0") lensCovered = false
       return
@@ -397,12 +397,20 @@ Item {
       return p.substring(0, p.length - 7)
     return p
   }
+  function safeBaseDir(p) {
+    p = String(p || "")
+    if (!p.length || p.charAt(0) !== "/" || p.indexOf("..") !== -1) return false
+    if (p === "/tmp" || p.indexOf("/tmp/") === 0) return false
+    if (p === "/var/tmp" || p.indexOf("/var/tmp/") === 0) return false
+    if (p === "/dev/shm" || p.indexOf("/dev/shm/") === 0) return false
+    return true
+  }
   readonly property string runtimeDir: {
     var r = Quickshell.env("XDG_RUNTIME_DIR") || ""
-    if (r.length && r.indexOf("/tmp") !== 0 && r.indexOf("/var/tmp") !== 0 && r.indexOf("/dev/shm") !== 0)
+    if (safeBaseDir(r))
       return r + "/camy"
     var s = Quickshell.env("XDG_STATE_HOME") || ""
-    if (s.length)
+    if (safeBaseDir(s))
       return s + "/camy"
     return (Quickshell.env("HOME") || "") + "/.local/state/camy"
   }
@@ -422,7 +430,7 @@ Item {
   }
 
   function helperPathAllowed(p) {
-    if (!p || p.charAt(0) !== "/" || p.indexOf("\n") !== -1) return false
+    if (!p || p.charAt(0) !== "/" || p.indexOf("\n") !== -1 || p.indexOf("..") !== -1) return false
     if (p.indexOf("/tmp/") === 0 || p === "/tmp") return false
     if (p.indexOf("/var/tmp/") === 0 || p === "/var/tmp") return false
     if (p.indexOf("/dev/shm/") === 0 || p === "/dev/shm") return false
@@ -446,6 +454,9 @@ Item {
       "-u", "CAMY_HELPER_PIN",
       "-u", "CAMY_HELPER_ASSET",
       "-u", "CAMY_HELPER_MACHINE",
+      "-u", "CAMY_USE_LOCAL_HELPER",
+      "-u", "CAMY_HYPR_DIR",
+      "-u", "CAMY_SKIP_HYPR_RELOAD",
       "CAMY_BOOTSTRAP_LOG=" + bootstrapLog,
       "bash", pluginRoot + "/run.sh", "--print-path"
     ]

@@ -38,16 +38,22 @@ function parseLine(text) {
   try { return JSON.parse(raw) } catch (e) { return { event: "error", error: "helper output was not JSON" } }
 }
 
-function previewFileUrl(path, seq) {
+function previewFileUrl(path, seq, allowedRoot) {
   path = String(path || "")
   if (path.charAt(0) !== "/") return ""
   if (path.indexOf("..") !== -1) return ""
+  if (path.indexOf("%") !== -1) return ""
   if (path.indexOf("://") !== -1) return ""
   if (path.indexOf("?") !== -1 || path.indexOf("#") !== -1) return ""
+  if (!/^\/[A-Za-z0-9_./-]+$/.test(path)) return ""
   if (path.indexOf("/tmp/") === 0 || path === "/tmp") return ""
   if (path.indexOf("/var/tmp/") === 0 || path.indexOf("/dev/shm/") === 0) return ""
   if (!/\/preview-[ab]\.jpg$/.test(path)) return ""
   if (path.indexOf("/camy/") === -1) return ""
+  if (allowedRoot) {
+    var root = String(allowedRoot).replace(/\/+$/, "")
+    if (!root || root.charAt(0) !== "/" || path.indexOf(root + "/") !== 0) return ""
+  }
   return "file://" + path + "?" + seq
 }
 
@@ -74,6 +80,9 @@ if (previewFileUrl("/run/user/1000/camy/../preview-a.jpg", 1) !== "") throw new 
 if (previewFileUrl("https://evil/preview-a.jpg", 1) !== "") throw new Error("remote")
 if (previewFileUrl("/tmp/camy-1000/cam/preview-b.jpg", 2) !== "") throw new Error("tmp fallback")
 if (previewFileUrl("/var/tmp/camy/cam/preview-a.jpg", 1) !== "") throw new Error("var tmp")
+if (previewFileUrl("/run/user/1000/camy/%2e%2e/preview-a.jpg", 1) !== "") throw new Error("percent encoded traversal")
+if (previewFileUrl("/run/user/1000/camy/Y-CAM/preview-a.jpg", 3, "/run/user/1000/camy") !== "file:///run/user/1000/camy/Y-CAM/preview-a.jpg?3") throw new Error("allowed root good")
+if (previewFileUrl("/mnt/evil/camy/Y-CAM/preview-a.jpg", 3, "/run/user/1000/camy") !== "") throw new Error("outside allowed root")
 if (plain("\x1b[31mred\x1b[0m", 200) !== "red") throw new Error("ansi")
 if (plain("\x1b]8;;https://evil.example/\x07text", 200) !== "text") throw new Error("osc")
 if (plain("a\u202eb", 200) !== "ab") throw new Error("bidi")

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # run.sh --print-path ignores unhashed helpers unless CAMY_USE_LOCAL_HELPER=1.
 set -euo pipefail
+umask 022
 cd "$(dirname "$0")/.."
 
 die() { printf 'run-ensure test: %s\n' "$*" >&2; exit 1; }
@@ -43,5 +44,12 @@ want=$data/camy/bin/camy
 export CAMY_USE_LOCAL_HELPER=1
 got=$(bash run.sh --print-path)
 [[ $got == /usr/bin/true ]] || die "opt-in did not use CAMY_HELPER_BINARY: $got"
+
+# Symlink bootstrap log (even resolving into /tmp) is refused.
+ln -s /tmp/camy-log-victim "$work/bootstrap.log"
+if CAMY_BOOTSTRAP_LOG=$work/bootstrap.log bash run.sh --print-path >/dev/null 2>"$work/err-log"; then
+  die "accepted symlink bootstrap log"
+fi
+grep -q 'shared tmp\|symlink' "$work/err-log" || die "bootstrap log refusal had unexpected error"
 
 printf 'run-ensure tests passed\n'

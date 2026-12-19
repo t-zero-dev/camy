@@ -81,7 +81,6 @@ Glyph code is internal inventory: 0 none, 3 S3, 7 S7, 10 both. The bar draws col
 | `discover` | USB / net / UVC inventory |
 | `watch` | Event loop (binary) |
 | `preview` | V4L2 MJPEG |
-| `recover` | Telnet restart of `live_camera_app` |
 | `holders` | Who has the UVC node open |
 
 Marketplace installs fetch the pinned helper into `$XDG_DATA_HOME/camy/bin`. Checkouts with Rust still use `scripts/build-helper.sh` so `CARGO_TARGET_DIR` is `${XDG_CACHE_HOME:-$HOME/.cache}/camy/target`, outside the plugin tree. Clippy: `deny(clippy::all)`, `warn(clippy::pedantic)`.

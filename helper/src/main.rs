@@ -102,13 +102,21 @@ fn json_ok(v: serde_json::Value) -> serde_json::Value {
 }
 
 fn connect(disc: &Discovery) -> Result<BlockingClient> {
+    let host_ip = disc
+        .host_ip
+        .as_deref()
+        .ok_or(Error::Disconnected("waiting for camera USB network"))?;
     let addr = format!("{}:{}", disc.camera_ip, disc.port);
-    BlockingClient::connect(&addr, Duration::from_secs(3))
+    BlockingClient::connect_from(&addr, Some(host_ip), Duration::from_secs(3))
 }
 
 fn connect_watch(disc: &Discovery) -> Result<Client> {
+    let host_ip = disc
+        .host_ip
+        .as_deref()
+        .ok_or(Error::Disconnected("waiting for camera USB network"))?;
     let addr = format!("{}:{}", disc.camera_ip, disc.port);
-    Client::connect(&addr, Duration::from_secs(3))
+    Client::connect_from(&addr, Some(host_ip), Duration::from_secs(3))
 }
 
 fn watch_owns_control() -> bool {

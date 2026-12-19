@@ -53,16 +53,22 @@ function parseLine(text) {
   try { return JSON.parse(raw) } catch (e) { return { event: "error", error: "helper output was not JSON" } }
 }
 
-function previewFileUrl(path, seq) {
+function previewFileUrl(path, seq, allowedRoot) {
   path = String(path || "")
   if (path.charAt(0) !== "/") return ""
   if (path.indexOf("..") !== -1) return ""
+  if (path.indexOf("%") !== -1) return ""
   if (path.indexOf("://") !== -1) return ""
   if (path.indexOf("?") !== -1 || path.indexOf("#") !== -1) return ""
+  if (!/^\/[A-Za-z0-9_./-]+$/.test(path)) return ""
   if (path.indexOf("/tmp/") === 0 || path === "/tmp") return ""
   if (path.indexOf("/var/tmp/") === 0 || path.indexOf("/dev/shm/") === 0) return ""
   if (!/\/preview-[ab]\.jpg$/.test(path)) return ""
   if (path.indexOf("/camy/") === -1) return ""
+  if (allowedRoot) {
+    var root = String(allowedRoot).replace(/\/+$/, "")
+    if (!root || root.charAt(0) !== "/" || path.indexOf(root + "/") !== 0) return ""
+  }
   return "file://" + path + "?" + seq
 }
 

@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Read;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -147,7 +148,11 @@ fn slot_same(a: Option<&Discovery>, b: Option<&Discovery>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            x.usb == y.usb && x.serial == y.serial && x.iface == y.iface && x.video == y.video
+            x.usb == y.usb
+                && x.serial == y.serial
+                && x.iface == y.iface
+                && x.host_ip == y.host_ip
+                && x.video == y.video
         }
         _ => false,
     }
@@ -270,7 +275,7 @@ fn pair_video(usb: &Path, videos: &[VideoNode], serial: &str) -> Option<(String,
             return Some((v.dev.clone(), v.name.clone()));
         }
     }
-    if !serial.is_empty() {
+    if serial.len() >= 6 {
         for v in videos {
             if v.name.contains(serial) {
                 return Some((v.dev.clone(), v.name.clone()));
@@ -329,20 +334,31 @@ fn find_net_iface(usb: &Path) -> Option<String> {
             return None;
         }
         let net = dir.join("net");
-        if net.is_dir() {
-            if let Ok(mut it) = fs::read_dir(&net) {
-                if let Some(Ok(ent)) = it.next() {
-                    return Some(ent.file_name().to_string_lossy().into_owned());
+        if fs::symlink_metadata(&net).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+            if let Ok(rd) = fs::read_dir(&net) {
+                let mut names: Vec<String> = rd
+                    .flatten()
+                    .map(|ent| ent.file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                if let Some(first) = names.into_iter().next() {
+                    return Some(first);
                 }
             }
         }
         if let Ok(rd) = fs::read_dir(dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_dir() {
-                    if let Some(n) = walk(&p, depth - 1) {
-                        return Some(n);
-                    }
+            let mut subdirs: Vec<PathBuf> = rd
+                .flatten()
+                .filter(|ent| {
+                    ent.file_type()
+                        .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+                })
+                .map(|ent| ent.path())
+                .collect();
+            subdirs.sort();
+            for p in subdirs {
+                if let Some(n) = walk(&p, depth - 1) {
+                    return Some(n);
                 }
             }
         }
@@ -364,7 +380,7 @@ fn iface_ipv4(iface: &str) -> Option<String> {
             continue;
         };
         let ip = sin.ip();
-        if !ip.is_unspecified() && !ip.is_loopback() {
+        if ip.is_private() || ip.is_link_local() {
             return Some(ip.to_string());
         }
     }
@@ -372,12 +388,12 @@ fn iface_ipv4(iface: &str) -> Option<String> {
 }
 
 pub fn sibling_ten(host: &str) -> Option<String> {
-    let mut oct: Vec<u8> = host.split('.').filter_map(|s| s.parse().ok()).collect();
-    if oct.len() != 4 {
+    let ip: Ipv4Addr = host.parse().ok()?;
+    if !ip.is_private() && !ip.is_link_local() {
         return None;
     }
-    oct[3] = 10;
-    Some(format!("{}.{}.{}.{}", oct[0], oct[1], oct[2], oct[3]))
+    let [a, b, c, _] = ip.octets();
+    Some(Ipv4Addr::new(a, b, c, 10).to_string())
 }
 
 pub const MAX_ID_LEN: usize = 64;
@@ -439,7 +455,25 @@ mod tests {
             sibling_ten("192.168.126.11").as_deref(),
             Some("192.168.126.10")
         );
+        assert_eq!(sibling_ten("169.254.1.2").as_deref(), Some("169.254.1.10"));
+        assert_eq!(sibling_ten("8.8.8.11"), None);
+        assert_eq!(sibling_ten("127.0.0.1"), None);
         assert_eq!(sibling_ten("bad"), None);
+    }
+
+    #[test]
+    fn find_net_iface_ignores_symlinked_subtrees() {
+        let root = std::env::temp_dir().join(format!("yolocam-symnet-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let other = root.join("other/1-2/net/eth99");
+        fs::create_dir_all(&other).unwrap();
+        let cam = root.join("cam");
+        fs::create_dir_all(&cam).unwrap();
+        symlink(root.join("other"), cam.join("subsystem")).unwrap();
+        assert_eq!(super::find_net_iface(&cam), None);
+        fs::create_dir_all(cam.join("1-1:1.0/net/usb0")).unwrap();
+        assert_eq!(super::find_net_iface(&cam).as_deref(), Some("usb0"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

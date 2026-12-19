@@ -7,9 +7,6 @@ description = "CamY helper for YoloLiv YoloCam S7 and S3"
 
 [features]
 default = []
-# Parked telnet recover. Off by default so vendor credentials are not
-# compiled into the helper the panel actually ships.
-recover = []
 
 [dependencies]
 libc = "0.2"

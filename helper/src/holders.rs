@@ -7,11 +7,16 @@
 
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 
 const MAX_HYPR_JSON: usize = 1_048_576;
+const HYPR_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_COMM: usize = 64;
 const MAX_CMDLINE: usize = 4096;
 const MAX_TITLE: usize = 256;
@@ -64,6 +69,9 @@ pub fn list(device: &str) -> Vec<Holder> {
         Err(_) => return Vec::new(),
     };
     let self_pid = std::process::id();
+    let self_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)));
     let windows = hypr_windows();
     let mut out = Vec::new();
     let Ok(proc) = fs::read_dir("/proc") else {
@@ -81,11 +89,11 @@ pub fn list(device: &str) -> Vec<Holder> {
         if !holds_device(&ent.path().join("fd"), device, want) {
             continue;
         }
-        let comm = proc_comm(pid);
-        let cmdline = proc_cmdline(pid);
-        if is_self_helper(&comm, &cmdline) {
+        if is_self_process(pid, self_exe.as_deref()) {
             continue;
         }
+        let comm = proc_comm(pid);
+        let cmdline = proc_cmdline(pid);
         let related = related_text(pid, &windows);
         let (label, kind) = classify(&comm, &cmdline, &related);
         out.push(Holder {
@@ -111,13 +119,27 @@ fn holds_device(fd_dir: &Path, device: &str, want: u64) -> bool {
         if link == Path::new(device) {
             return true;
         }
+        if !link.starts_with("/dev/") {
+            continue;
+        }
         if let Ok(meta) = fs::metadata(fd.path()) {
-            if meta.rdev() == want {
+            if meta.file_type().is_char_device() && meta.rdev() == want {
                 return true;
             }
         }
     }
     false
+}
+
+fn is_self_process(pid: u32, self_exe: Option<&Path>) -> bool {
+    let Some(want) = self_exe else {
+        return false;
+    };
+    let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    let resolved: PathBuf = fs::canonicalize(&exe).unwrap_or(exe);
+    resolved == want
 }
 
 fn proc_comm(pid: u32) -> String {
@@ -130,13 +152,13 @@ fn proc_comm(pid: u32) -> String {
 }
 
 fn proc_cmdline(pid: u32) -> String {
-    fs::read(format!("/proc/{pid}/cmdline"))
-        .ok()
-        .map(|b| {
-            let s = String::from_utf8_lossy(&b[..b.len().min(MAX_CMDLINE)]).replace('\0', " ");
-            clip(&s, MAX_CMDLINE)
-        })
-        .unwrap_or_default()
+    let Ok(f) = fs::File::open(format!("/proc/{pid}/cmdline")) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = Read::take(f, MAX_CMDLINE as u64).read_to_end(&mut buf);
+    let s = String::from_utf8_lossy(&buf).replace('\0', " ");
+    clip(&s, MAX_CMDLINE)
 }
 
 fn proc_ppid(pid: u32) -> Option<u32> {
@@ -199,6 +221,52 @@ fn related_text(pid: u32, windows: &[HyprWin]) -> String {
     blob
 }
 
+fn read_pipe_bounded(
+    stdout: &mut std::process::ChildStdout,
+    limit: usize,
+    budget: Duration,
+) -> Option<Vec<u8>> {
+    let fd = stdout.as_raw_fd();
+    // SAFETY: `fd` is the live pipe read end owned by `stdout`.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let deadline = Instant::now() + budget;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let wait = PollTimeout::try_from(remaining).unwrap_or(PollTimeout::ZERO);
+        let mut pfds = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut pfds, wait) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return None,
+        }
+        match stdout.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len().saturating_add(n) > limit {
+                    return None;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(buf)
+}
+
 fn hypr_windows() -> Vec<HyprWin> {
     let Ok(mut child) = Command::new("/usr/bin/hyprctl")
         .args(["clients", "-j"])
@@ -208,15 +276,15 @@ fn hypr_windows() -> Vec<HyprWin> {
     else {
         return Vec::new();
     };
-    let mut buf = Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = Read::take(&mut stdout, MAX_HYPR_JSON as u64 + 1).read_to_end(&mut buf);
-    }
+    let buf = child
+        .stdout
+        .take()
+        .and_then(|mut stdout| read_pipe_bounded(&mut stdout, MAX_HYPR_JSON, HYPR_TIMEOUT));
     let _ = child.kill();
     let _ = child.wait();
-    if buf.len() > MAX_HYPR_JSON {
+    let Some(buf) = buf else {
         return Vec::new();
-    }
+    };
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) else {
         return Vec::new();
     };
@@ -238,9 +306,8 @@ fn hypr_windows() -> Vec<HyprWin> {
         .collect()
 }
 
-fn is_self_helper(comm: &str, cmdline: &str) -> bool {
-    let hay = format!("{comm} {cmdline}").to_ascii_lowercase();
-    hay.contains("camy") || hay.contains("yolocam")
+fn is_self_comm(comm: &str) -> bool {
+    comm.eq_ignore_ascii_case("camy") || comm.eq_ignore_ascii_case("yolocam")
 }
 
 fn is_meet(hay: &str) -> bool {
@@ -253,7 +320,7 @@ fn is_meet(hay: &str) -> bool {
 }
 
 pub(crate) fn classify(comm: &str, cmdline: &str, extra: &str) -> (String, &'static str) {
-    if is_self_helper(comm, cmdline) {
+    if is_self_comm(comm) {
         return ("CamY helper".into(), "other");
     }
     let hay = format!("{comm} {cmdline} {extra}").to_ascii_lowercase();
@@ -371,6 +438,13 @@ mod tests {
             "",
         );
         assert_eq!(name, "CamY helper");
+        assert_eq!(kind, "other");
+    }
+
+    #[test]
+    fn camy_in_unrelated_cmdline_is_not_hidden_as_self() {
+        let (name, kind) = classify("ffmpeg", "/usr/bin/ffmpeg -i /dev/video0 camy.mp4", "");
+        assert_eq!(name, "ffmpeg");
         assert_eq!(kind, "other");
     }
 

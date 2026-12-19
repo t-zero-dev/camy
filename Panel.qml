@@ -160,7 +160,7 @@ Item {
     function onPreviewPathChanged() {
       var path = String(service.previewPath || "")
       if (path === "") return
-      var url = Model.previewFileUrl(path, service.previewSeq)
+      var url = Model.previewFileUrl(path, service.previewSeq, service.runtimeDir)
       if (url === "") return
       var useA = path.indexOf("preview-a") !== -1
       if (useA) {

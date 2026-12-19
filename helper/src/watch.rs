@@ -25,7 +25,7 @@ use camy::usbwatch::PlugWatch;
 use camy::{Error, Result};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 
-use super::{connect_watch, ctl_path, emit};
+use super::{connect_watch, emit};
 
 #[derive(Clone, Copy, Debug)]
 enum RpcBody {
@@ -166,9 +166,9 @@ pub fn run() -> Result<()> {
 
 impl Watch {
     fn open() -> Result<Self> {
-        let _dir = camy::preview::ensure_runtime_dir()?;
+        let dir = camy::preview::ensure_runtime_dir()?;
         let _ = camy::preview::harden_runtime_tree();
-        let sock_path = ctl_path();
+        let sock_path = dir.join("ctl.sock");
         let _ = std::fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).map_err(|e| Error::io_ctx(e, "ctl.sock"))?;
         listener.set_nonblocking(true).ok();
@@ -283,6 +283,13 @@ impl Watch {
         };
         if s.client.is_none() && s.disc.usb && s.last_reconnect.elapsed() > Duration::from_secs(3) {
             s.last_reconnect = Instant::now();
+            if s.disc.host_ip.is_none() {
+                if let Some(fresh) = discover::discover_all().get(model).cloned() {
+                    if fresh.usb && fresh.serial == s.disc.serial {
+                        s.disc = fresh;
+                    }
+                }
+            }
             s.client = open_client(&s.disc);
             if s.client.is_some() {
                 s.fill.reset();
@@ -609,25 +616,21 @@ impl Watch {
     }
 
     fn on_ctl(&mut self) {
-        if let Ok((stream, _)) = self.listener.accept() {
+        if let Ok((mut stream, _)) = self.listener.accept() {
             if !peer_is_self(&stream) {
                 return;
             }
-            stream.set_nonblocking(false).ok();
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-            let mut buf = String::new();
-            let mut reader = io::BufReader::new(&stream);
-            match read_cmd_line(&mut reader, &mut buf) {
-                Ok(0) => {}
-                Ok(_) => {
+            match read_ctl_line(&mut stream, Duration::from_millis(200)) {
+                Ok(Some(buf)) => {
                     let line = buf.trim();
                     if !line.is_empty() {
                         self.on_stdin(line);
                     }
                 }
-                Err(_) => {
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                     emit(serde_json::json!({"event":"error","error":"command too long"}));
                 }
+                Ok(None) | Err(_) => {}
             }
         }
     }
@@ -1181,8 +1184,7 @@ fn read_cmd_line(input: &mut impl BufRead, line: &mut String) -> io::Result<usiz
     }
     if buf.len() > MAX_CMD_LINE {
         if !buf.ends_with(b"\n") {
-            let mut rest = Vec::new();
-            let _ = input.read_until(b'\n', &mut rest);
+            discard_until_newline(input);
         }
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1191,6 +1193,71 @@ fn read_cmd_line(input: &mut impl BufRead, line: &mut String) -> io::Result<usiz
     }
     *line = String::from_utf8_lossy(&buf).into_owned();
     Ok(n)
+}
+
+fn discard_until_newline(input: &mut impl BufRead) {
+    while let Ok(avail) = input.fill_buf() {
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            input.consume(pos + 1);
+            break;
+        }
+        let len = avail.len();
+        input.consume(len);
+    }
+}
+
+fn read_ctl_line(stream: &mut UnixStream, budget: Duration) -> io::Result<Option<String>> {
+    stream.set_nonblocking(true)?;
+    let deadline = Instant::now() + budget;
+    let mut buf = Vec::with_capacity(256);
+    let mut tmp = [0u8; 512];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "ctl read timeout"));
+        }
+        let wait = PollTimeout::try_from(remaining).unwrap_or(PollTimeout::ZERO);
+        let mut pfds = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
+        let ready = poll(&mut pfds, wait).map_err(io::Error::from)?;
+        if ready == 0 {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "ctl read timeout"));
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = &tmp[..n];
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    if buf.len() + pos > MAX_CMD_LINE {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "command too long",
+                        ));
+                    }
+                    buf.extend_from_slice(&chunk[..pos]);
+                    break;
+                }
+                if buf.len() + n > MAX_CMD_LINE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "command too long",
+                    ));
+                }
+                buf.extend_from_slice(chunk);
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if buf.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    }
 }
 
 fn drain_preview(s: &mut Session) {
@@ -1319,9 +1386,12 @@ impl Fill {
 }
 
 fn write_peek(cid: u32, resp: u32, value: &serde_json::Value) {
-    let path = preview::runtime_dir().join("peek.json");
+    let Ok(dir) = preview::ensure_runtime_dir() else {
+        return;
+    };
+    let path = dir.join("peek.json");
     let body = serde_json::json!({"cid": cid, "resp": resp, "value": value});
-    let _ = std::fs::write(path, body.to_string());
+    let _ = preview::write_private(&path, body.to_string().as_bytes());
 }
 
 fn emit_s3_zoom(disc: &Discovery, raw: u32) {
@@ -1515,11 +1585,31 @@ mod tests {
 
     #[test]
     fn cmd_line_rejects_oversize() {
-        let mut cursor = std::io::Cursor::new(vec![b'x'; super::MAX_CMD_LINE + 8]);
-        cursor.get_mut().push(b'\n');
+        let mut raw = vec![b'x'; super::MAX_CMD_LINE + 4096];
+        raw.push(b'\n');
+        raw.extend_from_slice(b"{\"cmd\":\"refresh\"}\n");
+        let mut cursor = std::io::Cursor::new(raw);
         let mut line = String::new();
         let err = super::read_cmd_line(&mut cursor, &mut line).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let n = super::read_cmd_line(&mut cursor, &mut line).unwrap();
+        assert!(n > 0);
+        assert!(line.contains("refresh"));
+    }
+
+    #[test]
+    fn ctl_line_rejects_oversize_and_slow_timeout() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        a.write_all(&vec![b'a'; super::MAX_CMD_LINE + 16]).unwrap();
+        drop(a);
+        let err = super::read_ctl_line(&mut b, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let (_keep_open, mut c) = UnixStream::pair().unwrap();
+        let err = super::read_ctl_line(&mut c, Duration::from_millis(25)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]

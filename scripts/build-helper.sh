@@ -38,6 +38,8 @@ case "$CACHE_ROOT" in
   *) fail "cache root $CACHE_ROOT is not an absolute path" ;;
 esac
 is_shared_tmp "$CACHE_ROOT" && fail "cache root $CACHE_ROOT is shared tmp"
+RESOLVED_CACHE=$(realpath -m -- "$CACHE_ROOT")
+is_shared_tmp "$RESOLVED_CACHE" && fail "cache root resolves to shared tmp $RESOLVED_CACHE"
 if [ -e "$CACHE_ROOT" ]; then
   CACHE_ROOT=$(cd "$CACHE_ROOT" && pwd -P)
   is_shared_tmp "$CACHE_ROOT" && fail "cache root $CACHE_ROOT is shared tmp"
@@ -73,7 +75,7 @@ export CARGO_TARGET_DIR="$TARGET"
 command -v cargo >/dev/null || fail "cargo not on PATH; install Rust from https://rustup.rs/"
 
 cd "$PLUGIN/helper"
-cargo build --release
+cargo build --release --locked
 
 SRC="$TARGET/release/$BIN"
 [ -f "$SRC" ] || fail "missing $SRC"

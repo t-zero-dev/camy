@@ -46,7 +46,12 @@ sha256=${hashes[$machine]:-}
 data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 [[ $data_home == /* ]] || die "XDG_DATA_HOME is not an absolute path"
 refuse_shared "$data_home" >/dev/null
-dest_dir=$data_home/camy/bin
+camy_data_dir=$data_home/camy
+if [[ -e $camy_data_dir || -L $camy_data_dir ]]; then
+  refuse_shared "$camy_data_dir" >/dev/null
+  check_private_dir "$camy_data_dir"
+fi
+dest_dir=$camy_data_dir/bin
 dest=$dest_dir/camy
 
 hash_of() { sha256sum -- "$1" | awk '{print $1}'; }
@@ -66,10 +71,15 @@ refuse_oversize() {
 
 if [[ -e $dest || -L $dest ]]; then
   [[ ! -L $dest ]] || die "helper dest is a symlink"
+  [[ -f $dest ]] || die "helper dest is not a regular file"
   if [[ -d $dest_dir ]]; then
     refuse_shared "$dest_dir" >/dev/null
     check_private_dir "$dest_dir"
   fi
+  uid=$(id -u)
+  [[ $(stat -c %u -- "$dest") == "$uid" ]] || die "helper dest is not owned by uid $uid"
+  dest_mode=$(stat -c %a -- "$dest")
+  [[ $((8#$dest_mode & 8#022)) -eq 0 ]] || die "helper dest is group/world-writable (mode $dest_mode)"
   if [[ -x $dest ]] && [[ $(hash_of "$dest") == "$sha256" ]]; then
     [[ ${1:-} == --print-path ]] && printf '%s\n' "$dest"
     exit 0
@@ -83,7 +93,14 @@ install -d -m 700 -- "$cache_root/camy"
 refuse_shared "$cache_root/camy" >/dev/null
 check_private_dir "$cache_root/camy"
 work=$(mktemp -d "$cache_root/camy/fetch.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+new=''
+cleanup() {
+  if [[ -n $new ]]; then
+    rm -f -- "$new"
+  fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
 tmp=$work/$asset
 
 if [[ -n ${CAMY_HELPER_ASSET:-} ]]; then
@@ -92,8 +109,8 @@ if [[ -n ${CAMY_HELPER_ASSET:-} ]]; then
   cp -- "$CAMY_HELPER_ASSET" "$tmp"
 else
   url=${CAMY_HELPER_URL:-https://github.com/$repo/releases/download/$tag/$asset}
-  [[ $url == https://github.com/t-zero-dev/camy/* ]] \
-    || die "CAMY_HELPER_URL must be an https://github.com/t-zero-dev/camy/ URL"
+  [[ $url =~ ^https://github\.com/t-zero-dev/camy/[A-Za-z0-9._/%+-]+$ && $url != *..* ]] \
+    || die "CAMY_HELPER_URL must be a clean https://github.com/t-zero-dev/camy/ URL"
   set +e
   curl -fsSL --proto https --proto-redir https \
     --connect-timeout 10 --max-time 30 --retry 2 --retry-max-time 30 \
@@ -126,18 +143,20 @@ fi
 
 [[ $(head -c 4 "$tmp") == $'\x7fELF' ]] || die "Pinned helper is not an ELF executable."
 
+install -d -m 700 -- "$camy_data_dir"
+refuse_shared "$camy_data_dir" >/dev/null
+check_private_dir "$camy_data_dir"
 install -d -m 700 -- "$dest_dir"
 refuse_shared "$dest_dir" >/dev/null
 check_private_dir "$dest_dir"
 [[ ! -L $dest ]] || die "helper dest is a symlink"
-chmod 755 -- "$tmp"
+chmod 700 -- "$tmp"
 # Temp-and-rename so a half-written dest is never executable as the helper.
-new=$dest_dir/camy.new
-rm -f -- "$new"
+new=$(mktemp "$dest_dir/camy.new.XXXXXX")
 mv -f -- "$tmp" "$new"
-chmod 755 -- "$new"
+chmod 700 -- "$new"
 mv -f -- "$new" "$dest"
-trap 'rm -rf "$work"' EXIT
+new=''
 
 [[ ${1:-} == --print-path ]] && printf '%s\n' "$dest"
 exit 0

@@ -59,6 +59,14 @@ want=$data/camy/bin/camy
 got2=$(bash scripts/fetch-helper.sh --print-path)
 [[ $got2 == "$want" ]] || die "second print-path changed path"
 
+# Group/world-writable cached dest is refused.
+chmod 777 -- "$want"
+if bash scripts/fetch-helper.sh --print-path >/dev/null 2>"$work/err-mode"; then
+  die "accepted a world-writable cached helper"
+fi
+grep -q 'group/world-writable' "$work/err-mode" || die "mode refusal did not explain writability"
+chmod 700 -- "$want"
+
 # Mismatch is refused and dest is left as the good file.
 badasset=$work/bad.bin
 printf '\x7fELFBAD' > "$badasset"

@@ -1,7 +1,9 @@
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
+
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 
 use crate::error::{Error, Result};
 use crate::params;
@@ -59,13 +61,35 @@ pub struct Client {
 
 impl Client {
     pub fn connect(addr: &str, timeout: Duration) -> Result<Self> {
-        let stream = TcpStream::connect_timeout(
-            &addr
-                .parse()
-                .map_err(|e| Error::Protocol(format!("addr: {e}")))?,
-            timeout,
-        )
-        .map_err(|e| Error::io_ctx(e, format!("connect {addr}")))?;
+        Self::connect_from(addr, None, timeout)
+    }
+
+    /// Connect to the camera, optionally binding the local source address to
+    /// the USB gadget host IPv4 so traffic cannot route over LAN/VPN.
+    pub fn connect_from(addr: &str, local_ip: Option<&str>, timeout: Duration) -> Result<Self> {
+        let remote: SocketAddr = addr
+            .parse()
+            .map_err(|e| Error::Protocol(format!("addr: {e}")))?;
+        let stream = match local_ip {
+            Some(host) => {
+                let bind_ip: Ipv4Addr = host
+                    .parse()
+                    .map_err(|e| Error::Protocol(format!("host ip: {e}")))?;
+                if !bind_ip.is_private() && !bind_ip.is_link_local() {
+                    return Err(Error::Invalid("host ip must be private".into()));
+                }
+                let SocketAddr::V4(v4) = remote else {
+                    return Err(Error::Invalid("camera addr must be ipv4".into()));
+                };
+                if !v4.ip().is_private() && !v4.ip().is_link_local() {
+                    return Err(Error::Invalid("camera ip must be private".into()));
+                }
+                connect_bound_v4(bind_ip, v4, timeout)
+                    .map_err(|e| Error::io_ctx(e, format!("connect {addr}")))?
+            }
+            None => TcpStream::connect_timeout(&remote, timeout)
+                .map_err(|e| Error::io_ctx(e, format!("connect {addr}")))?,
+        };
         stream.set_nodelay(true).ok();
         stream
             .set_read_timeout(Some(Duration::from_millis(250)))
@@ -200,6 +224,12 @@ impl BlockingClient {
         })
     }
 
+    pub fn connect_from(addr: &str, local_ip: Option<&str>, timeout: Duration) -> Result<Self> {
+        Ok(Self {
+            inner: Client::connect_from(addr, local_ip, timeout)?,
+        })
+    }
+
     fn write_msg(&mut self, msg: &Message) -> Result<()> {
         const PACE: Duration = Duration::from_millis(160);
         let elapsed = self.inner.last_rpc.elapsed();
@@ -290,6 +320,96 @@ impl BlockingClient {
             }
         }
     }
+}
+
+fn connect_bound_v4(
+    bind_ip: Ipv4Addr,
+    remote: std::net::SocketAddrV4,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    // SAFETY: creates a non-blocking close-on-exec IPv4 TCP socket.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly created socket descriptor owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+    let mut local: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    local.sin_family = libc::AF_INET as libc::sa_family_t;
+    local.sin_port = 0;
+    local.sin_addr = libc::in_addr {
+        s_addr: u32::from(bind_ip).to_be(),
+    };
+    // SAFETY: `local` is a valid initialized `sockaddr_in` for `AF_INET`.
+    let rc = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            std::ptr::from_ref(&local).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut dst: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    dst.sin_family = libc::AF_INET as libc::sa_family_t;
+    dst.sin_port = remote.port().to_be();
+    dst.sin_addr = libc::in_addr {
+        s_addr: u32::from(*remote.ip()).to_be(),
+    };
+    // SAFETY: `dst` is a valid initialized `sockaddr_in` for `AF_INET`.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            std::ptr::from_ref(&dst).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(err);
+        }
+        let wait = PollTimeout::try_from(timeout).unwrap_or(PollTimeout::ZERO);
+        let mut pfds = [PollFd::new(fd.as_fd(), PollFlags::POLLOUT)];
+        let ready = poll(&mut pfds, wait).map_err(io::Error::from)?;
+        if ready == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "connection timed out",
+            ));
+        }
+        let mut so_err: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: queries `SO_ERROR` on the live socket `fd`.
+        let g = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                std::ptr::from_mut(&mut so_err).cast(),
+                &raw mut len,
+            )
+        };
+        if g < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if so_err != 0 {
+            return Err(io::Error::from_raw_os_error(so_err));
+        }
+    }
+
+    let stream = TcpStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 #[cfg(test)]
